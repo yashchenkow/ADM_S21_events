@@ -115,7 +115,7 @@ def reply(token, chat_id, text, *, menu=False):
                  link_preview_options={"is_disabled": True}, **fields)
 
 
-def handle(message, config, owner_file):
+def handle(message, config, state):
     chat = message.get("chat", {})
     incoming = message.get("text", "").strip()
     if chat.get("type") != "private" or not incoming:
@@ -124,18 +124,17 @@ def handle(message, config, owner_file):
     chat_id = chat["id"]
     token = config["token"]
     command = PERIODS.get(incoming, incoming)
-    if not owner_file.exists():
+    owner_file = state / "on-demand-owner"
+    access_file = state / f"on-demand-chat-{chat_id}"
+    is_owner = owner_file.is_file() and owner_file.read_text(encoding="utf-8").strip() == str(chat_id)
+    if not is_owner and not access_file.is_file():
         if compare_digest(incoming.encode(), f"/start {config['pair_code']}".encode()):
-            temporary = owner_file.with_suffix(".tmp")
-            temporary.write_text(str(chat_id), encoding="utf-8")
-            temporary.replace(owner_file)
+            access_file.touch(mode=0o600)
             reply(token, chat_id, "Чат подключён. Выбери период.", menu=True)
-        elif incoming == "/start":
-            reply(token, chat_id, "Для подключения отправь /start и код привязки через пробел.")
+        elif incoming.partition(" ")[0] == "/start":
+            reply(token, chat_id, "Для подключения отправь /start и код доступа от администратора через пробел.")
         return
 
-    if chat_id != int(owner_file.read_text(encoding="utf-8")):
-        return
     if command not in PERIODS.values():
         reply(token, chat_id, "Выбери период, чтобы посмотреть события кампуса.", menu=True)
         return
@@ -160,7 +159,6 @@ def main():
         raise RuntimeError("Код привязки должен содержать 16–64 латинских буквы, цифры, дефисы или подчёркивания.")
     state = Path(os.environ.get("SCHOOL21_BOT_STATE_DIR", "/app/data"))
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    owner_file = state / "on-demand-owner"
     bot = telegram(config["token"], "getMe")
     print(f"Бот @{bot['username']} запущен.", flush=True)
     offset = 0
@@ -169,7 +167,7 @@ def main():
             updates = telegram(config["token"], "getUpdates", offset=offset, timeout=15,
                                allowed_updates=["message"])
             for update in updates:
-                handle(update.get("message", {}), config, owner_file)
+                handle(update.get("message", {}), config, state)
                 offset = update["update_id"] + 1
         except (RuntimeError, OSError) as error:
             print(str(error) if isinstance(error, RuntimeError) else type(error).__name__,
