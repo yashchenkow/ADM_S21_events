@@ -1,6 +1,7 @@
 """Telegram bot for on-demand School 21 campus events."""
 from datetime import date, datetime, timedelta
 from hmac import compare_digest
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,15 @@ from platform_api import LOCAL, load_events
 WEEKDAYS = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
 MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня",
           "июля", "августа", "сентября", "октября", "ноября", "декабря")
+EMOJI_DEFAULTS = {"CALENDAR": "🗓", "DAY": "👉"}
+SCHOOL21_EMOJI_SET = "School21Emojis"
+EMOJI_VARIANTS = {"CALENDAR": ("🗓", "📅", "📆"), "DAY": ("👉", "☞")}
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
 def telegram(token, method, **fields):
@@ -31,7 +41,7 @@ def telegram(token, method, **fields):
             code = error.code
         hint = {401: "Проверьте токен BotFather.", 403: "Проверьте, что бот не заблокирован.",
                 409: "Для настройки нужен бот без активного webhook или другого получателя обновлений."}
-        raise RuntimeError(f"Telegram {method} — HTTP {code}. {hint.get(code, '')}".strip()) from None
+        raise TelegramError(code, f"Telegram {method} — HTTP {code}. {hint.get(code, '')}".strip()) from None
     except (URLError, OSError, ValueError):
         raise RuntimeError(f"Telegram {method} — не удалось получить ответ.") from None
     if not payload.get("ok"):
@@ -45,25 +55,86 @@ def day_label(day):
 
 
 
-def announcement(first, last, events):
-    period = day_label(first) if first == last else f"{day_label(first)} — {day_label(last)}"
-    lines = ["События Казанского кампуса «Школы 21»", f"{period} · время Казани"]
+def announcement(first, last, events, emoji):
+    if first == last:
+        period = day_label(first)
+    elif (first.year, first.month) == (last.year, last.month):
+        period = f"{first.day}–{day_label(last)}"
+    else:
+        period = f"{day_label(first)} — {day_label(last)}"
+    yield f"<b>{emoji['CALENDAR']} События кампуса {period}</b>"
     if not events:
-        lines.extend(["", "На эти даты в расписании пока нет мероприятий."])
+        yield ""
+        yield "На эти даты в расписании пока нет мероприятий."
     previous_day = None
     for event in events:
         day = date.fromisoformat(event["date"])
         if day != previous_day:
-            lines.extend(["", f"{WEEKDAYS[day.weekday()]}, {day_label(day)}"])
+            yield ""
+            yield f"<b>{emoji['DAY']} {WEEKDAYS[day.weekday()]}, {day_label(day)}</b>"
             previous_day = day
         end = event["end"]
         if event["endDate"] != event["date"]:
             end += f" ({day_label(date.fromisoformat(event['endDate']))})"
         location = re.sub(r"^(?:локация\s*:\s*)+", "", event.get("location", ""),
                           flags=re.IGNORECASE).strip()
-        lines.append(f"• {event['start']}–{end} — {event['name']}. "
-                     f"{location or 'Место пока не указано.'}")
-    return "\n".join(lines)
+        details = f"{event['start']}–{end} — {event['name'].rstrip('.')}. {location or 'Место пока не указано'}"
+        for part in message_parts(details.rstrip(".") + "."):
+            yield escape(part, quote=False)
+
+
+def formatted_parts(lines):
+    current = []
+    length = 0
+    for line in lines:
+        # Entities and tags may extend the payload, while only rendered text counts.
+        line_length = len(re.sub(r"<[^>]*>", "", line).encode("utf-16-le")) // 2 + 1
+        line_length -= sum(line.count(entity) * (len(entity) - 1)
+                           for entity in ("&amp;", "&lt;", "&gt;"))
+        if length + line_length > 4000 and current:
+            yield "\n".join(current).strip()
+            current, length = [], 0
+        current.append(line)
+        length += line_length
+    if current:
+        yield "\n".join(current).strip()
+
+
+def custom_emoji(token):
+    ids = {key: os.environ.get(f"SCHOOL21_EMOJI_{key}_ID", "").strip()
+           for key in EMOJI_DEFAULTS}
+    ids = {key: value for key, value in ids.items() if re.fullmatch(r"[0-9]{1,20}", value)}
+    stickers = []
+    try:
+        if ids:
+            stickers = telegram(token, "getCustomEmojiStickers", custom_emoji_ids=list(set(ids.values())))
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr, flush=True)
+    alternatives = {sticker["custom_emoji_id"]: sticker["emoji"] for sticker in stickers
+                    if sticker.get("custom_emoji_id") and sticker.get("emoji")}
+    selected = {key: (value, alternatives[value]) for key, value in ids.items() if value in alternatives}
+    if len(selected) != len(EMOJI_DEFAULTS):
+        try:
+            pack = telegram(token, "getStickerSet", name=SCHOOL21_EMOJI_SET)
+        except RuntimeError as error:
+            print(str(error), file=sys.stderr, flush=True)
+        else:
+            for key, variants in EMOJI_VARIANTS.items():
+                if key in selected:
+                    continue
+                position = os.environ.get(f"SCHOOL21_EMOJI_{key}_POSITION", "").strip()
+                stickers = pack["stickers"]
+                if re.fullmatch(r"[1-9][0-9]{0,2}", position) and int(position) <= len(stickers):
+                    candidates = [stickers[int(position) - 1]]
+                else:
+                    candidates = [sticker for sticker in stickers
+                                  if sticker.get("emoji", "").replace("\ufe0f", "") in variants]
+                sticker = next((item for item in candidates
+                                if item.get("custom_emoji_id") and item.get("emoji")), None)
+                if sticker:
+                    selected[key] = (sticker["custom_emoji_id"], sticker["emoji"])
+    return {key: f'<tg-emoji emoji-id="{value}">{escape(alt)}</tg-emoji>'
+            for key, (value, alt) in selected.items()}
 
 
 def message_parts(text):
@@ -146,7 +217,19 @@ def handle(message, config, state):
         print(f"Ошибка загрузки расписания: {type(error).__name__}.", file=sys.stderr, flush=True)
         reply(token, chat_id, "Не удалось загрузить расписание. Попробуй ещё раз.", menu=True)
         return
-    reply(token, chat_id, announcement(first, last, events), menu=True)
+    emoji = {**EMOJI_DEFAULTS, **config.get("emoji", {})}
+    for part in formatted_parts(announcement(first, last, events, emoji)):
+        fields = dict(chat_id=chat_id, parse_mode="HTML", reply_markup=KEYBOARD,
+                      link_preview_options={"is_disabled": True})
+        try:
+            telegram(token, "sendMessage", text=part, **fields)
+        except TelegramError as error:
+            if error.status != 400 or "<tg-emoji " not in part:
+                raise
+            fallback = {value: EMOJI_DEFAULTS[key] for key, value in config["emoji"].items()}
+            for tag, regular_emoji in fallback.items():
+                part = part.replace(tag, regular_emoji)
+            telegram(token, "sendMessage", text=part, **fields)
 
 
 def main():
@@ -160,7 +243,8 @@ def main():
     state = Path(os.environ.get("SCHOOL21_BOT_STATE_DIR", "/app/data"))
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     bot = telegram(config["token"], "getMe")
-    print(f"Бот @{bot['username']} запущен.", flush=True)
+    config["emoji"] = custom_emoji(config["token"])
+    print(f"Бот @{bot['username']} запущен · оформление School21Emojis.", flush=True)
     offset = 0
     while True:
         try:
